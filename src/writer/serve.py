@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import datetime
 import html
 import importlib.util
 import io
@@ -32,13 +33,13 @@ from typing import (
 )
 from urllib.parse import urlsplit
 
-import orjson
 import uvicorn
 from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.routing import Mount
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
+from pydantic_core import to_json
 from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
 
 import writer
@@ -95,6 +96,40 @@ class WriterFastAPI(FastAPI, WriterAsgi):  # type: ignore
 
 
 app: WriterFastAPI = cast(WriterFastAPI, None)
+
+
+def _isoformat_aware_datetimes(value: Any) -> Any:
+    """
+    Event results and mail carry raw values from user code to the frontend.
+    Timezone-aware datetimes in them keep their explicit UTC offset
+    (e.g. "2024-01-02T03:04:05+00:00") instead of the "Z" suffix that
+    pydantic_core.to_json writes for UTC.
+
+    Returns `value` itself when it contains no aware datetime. Otherwise only
+    the containers on the path to a converted datetime are copied; unchanged
+    subtrees are shared and `value` is never mutated.
+    """
+    if isinstance(value, datetime.datetime):
+        return value.isoformat() if value.tzinfo is not None else value
+    if isinstance(value, dict):
+        new_dict = None
+        for key, item in value.items():
+            new_item = _isoformat_aware_datetimes(item)
+            if new_item is not item:
+                if new_dict is None:
+                    new_dict = dict(value)
+                new_dict[key] = new_item
+        return value if new_dict is None else new_dict
+    if isinstance(value, (list, tuple)):
+        new_list = None
+        for index, item in enumerate(value):
+            new_item = _isoformat_aware_datetimes(item)
+            if new_item is not item:
+                if new_list is None:
+                    new_list = list(value)
+                new_list[index] = new_item
+        return value if new_list is None else new_list
+    return value
 
 
 def get_asgi_app(
@@ -651,7 +686,8 @@ def get_asgi_app(
 
     async def _send_json_or_queue(session_id: str, data: Any, websocket: WebSocket):
         try:
-            binary_data = orjson.dumps(data)
+            # Compact UTF-8 bytes; non-finite floats are encoded as null to keep valid JSON.
+            binary_data = to_json(data, inf_nan_mode="null")
             await websocket.send_bytes(binary_data)
         except (RuntimeError, WebSocketDisconnect):
             await app_runner.queue_message(session_id, data)
@@ -752,6 +788,8 @@ def get_asgi_app(
         )
         if apsr is not None and apsr.payload is not None:
             res_payload = typing.cast(EventResponsePayload, apsr.payload).model_dump()
+            res_payload["result"] = _isoformat_aware_datetimes(res_payload["result"])
+            res_payload["mail"] = _isoformat_aware_datetimes(res_payload["mail"])
         if res_payload is not None:
             response.payload = res_payload
         await _send_json_or_queue(session_id, response.model_dump(), websocket)
@@ -846,6 +884,7 @@ def get_asgi_app(
         apsr = await app_runner.handle_state_enquiry(session_id)
         if apsr is not None and apsr.payload is not None:
             res_payload = typing.cast(StateEnquiryResponsePayload, apsr.payload).model_dump()
+            res_payload["mail"] = _isoformat_aware_datetimes(res_payload["mail"])
         if res_payload is not None:
             response.payload = res_payload
         await _send_json_or_queue(session_id, response.model_dump(), websocket)

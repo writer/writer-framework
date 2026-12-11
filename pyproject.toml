@@ -40,7 +40,10 @@ jinja2 = "^3.1.4"
 pandas = ">= 2.2.0, < 3"
 plotly = "^5.24.1"
 pyarrow = ">= 15.0.0, < 19.0.0"
-pydantic = ">= 2.6.0, < 3"
+# writer.serve encodes the websocket stream with pydantic_core.to_json(inf_nan_mode="null").
+# pydantic 2.6 (pydantic-core 2.16) ignores that option and writes NaN/Infinity; pydantic 2.7.0
+# pins pydantic-core==2.18.1, which writes null. Every pydantic 2.x release pins its core exactly.
+pydantic = ">= 2.7.0, < 3"
 numpy = [
     {version = "<=2.0.2", python = "<3.10"},
     {version = "^2.0", python = ">=3.10"}
@@ -54,7 +57,6 @@ watchdog = ">= 3.0.0, < 4"
 websockets = ">= 12, < 16"
 writer-sdk = ">= 2.3.2, < 3"
 python-multipart = ">=0.0.7, < 1"
-orjson = "^3.11.0, <4"
 launchdarkly-server-sdk = "^9.12.0"
 
 [tool.poetry.group.build]

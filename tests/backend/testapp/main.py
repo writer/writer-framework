@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import logging
 import statistics
 
@@ -59,6 +60,17 @@ def update_cities(state, payload):
 
 def nineninenine():
     return 999
+
+
+def frontend_values(state):
+    utc_timestamp = datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
+    state.call_frontend_function("values", "receive", [utc_timestamp])
+    return {
+        "utc_timestamp": utc_timestamp,
+        "naive_timestamp": datetime.datetime(2024, 1, 2, 3, 4, 5),
+        "text": "Café ✓",
+        "ratio": float("nan"),
+    }
 
 
 def create_text_widget(ui: WriterUIManager):
