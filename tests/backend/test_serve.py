@@ -1,3 +1,4 @@
+import datetime
 import json
 import mimetypes
 from typing import Any
@@ -31,6 +32,35 @@ def parse_sse_stream(response):
             except json.JSONDecodeError:
                 continue
     return events
+
+
+def _receive_response_frame(websocket, tracking_id: int) -> bytes:
+    """
+    Returns the raw frame answering `tracking_id`. Responses must be binary
+    frames; only announcements are sent as text.
+    """
+    while True:
+        message = websocket.receive()
+        if message.get("text") is not None:
+            assert json.loads(message["text"])["messageType"] == "announcement"
+            continue
+        frame = message["bytes"]
+        if json.loads(frame)["trackingId"] == tracking_id:
+            return frame
+
+
+def _reject_constant(constant: str):
+    raise ValueError(f"{constant} is not valid JSON")
+
+
+def _assert_compact_standard_json(frame: bytes) -> Any:
+    """
+    Parses `frame` as standard JSON and checks it is UTF-8 without whitespace
+    separators or escaped non-ASCII characters.
+    """
+    parsed = json.loads(frame.decode("utf-8"), parse_constant=_reject_constant)
+    assert frame == json.dumps(parsed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return parsed
 
 
 class TestServe:
@@ -69,6 +99,125 @@ class TestServe:
                 a = websocket.receive_bytes()
                 assert json.loads(a.decode()).get("messageType") == "eventResponse"
                 websocket.close(1000)
+
+    def test_stream_responses_are_compact_utf8_json_bytes(self) -> None:
+        asgi_app: fastapi.FastAPI = writer.serve.get_asgi_app(
+            test_app_dir, "run")
+        with fastapi.testclient.TestClient(asgi_app) as client:
+            session_id = client.post("/api/init", json={
+                "proposedSessionId": None
+            }).json()["sessionId"]
+            with client.websocket_connect("/api/stream") as websocket:
+                websocket.send_json({
+                    "type": "streamInit",
+                    "trackingId": 0,
+                    "payload": {"sessionId": session_id}
+                })
+
+                websocket.send_json({"type": "keepAlive", "trackingId": 1, "payload": {}})
+                assert _receive_response_frame(websocket, 1) == \
+                    b'{"messageType":"keepAliveResponse","trackingId":1,"payload":null}'
+
+                # Text input bound to "b.just_binding"
+                websocket.send_json({
+                    "type": "event",
+                    "trackingId": 2,
+                    "payload": {
+                        "type": "wf-change",
+                        "instancePath": [
+                            {"componentId": "5ee24c0d-e09e-4789-a9f9-111d5d581f11", "instanceNumber": 0}
+                        ],
+                        "payload": "Café ✓ 日本"
+                    }
+                })
+                frame = _receive_response_frame(websocket, 2)
+                assert '"+b.just_binding":"Café ✓ 日本"'.encode("utf-8") in frame
+                _assert_compact_standard_json(frame)
+
+                # Slider bound to "hue_rotation"; its payload is parsed with float()
+                websocket.send_json({
+                    "type": "event",
+                    "trackingId": 3,
+                    "payload": {
+                        "type": "wf-number-change",
+                        "instancePath": [
+                            {"componentId": "ee82e035-cfb2-4d00-95ce-ccbb9eb2dbb9", "instanceNumber": 0}
+                        ],
+                        "payload": "-Infinity"
+                    }
+                })
+                frame = _receive_response_frame(websocket, 3)
+                assert b'"+hue_rotation":null' in frame
+                _assert_compact_standard_json(frame)
+                websocket.close(1000)
+
+    def test_stream_event_result_keeps_values_from_user_code(self) -> None:
+        asgi_app: fastapi.FastAPI = writer.serve.get_asgi_app(
+            test_app_dir, "edit")
+        origin = {"Origin": "http://localhost"}
+        with fastapi.testclient.TestClient(asgi_app) as client:
+            session_id = client.post("/api/init", json={
+                "proposedSessionId": None
+            }, headers=origin).json()["sessionId"]
+            with client.websocket_connect("/api/stream", headers=origin) as websocket:
+                websocket.send_json({
+                    "type": "streamInit",
+                    "trackingId": 0,
+                    "payload": {"sessionId": session_id}
+                })
+                websocket.send_json({
+                    "type": "event",
+                    "trackingId": 1,
+                    "payload": {
+                        "type": "wf-built-run",
+                        "handler": "frontend_values",
+                        "payload": None
+                    }
+                })
+                frame = _receive_response_frame(websocket, 1)
+                assert '"text":"Café ✓"'.encode("utf-8") in frame
+                response = _assert_compact_standard_json(frame)
+                payload = response["payload"]
+                assert payload["result"] == {
+                    "ok": True,
+                    "result": {
+                        "utc_timestamp": "2024-01-02T03:04:05+00:00",
+                        "naive_timestamp": "2024-01-02T03:04:05",
+                        "text": "Café ✓",
+                        "ratio": None,
+                    }
+                }
+                assert {
+                    "type": "functionCall",
+                    "payload": {
+                        "moduleKey": "values",
+                        "functionName": "receive",
+                        "args": ["2024-01-02T03:04:05+00:00"]
+                    }
+                } in payload["mail"]
+                websocket.close(1000)
+
+    def test_datetime_normalisation_shares_unchanged_values(self) -> None:
+        date_free = {
+            "rows": [{"id": i, "tags": ["a", "b"], "meta": {"t": "2024-01-02T03:04:05Z"}} for i in range(3)],
+            "pair": (1, "2024-01-02T03:04:05+00:00"),
+        }
+        assert writer.serve._isoformat_aware_datetimes(date_free) is date_free
+
+        utc = datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
+        naive = datetime.datetime(2024, 1, 2, 3, 4, 5)
+        untouched = {"tags": ["a", "b"]}
+        payload = {"untouched": untouched, "rows": [{"at": utc, "naive": naive}, {"x": 1}], "pair": (utc,)}
+        result = writer.serve._isoformat_aware_datetimes(payload)
+        assert result == {
+            "untouched": {"tags": ["a", "b"]},
+            "rows": [{"at": "2024-01-02T03:04:05+00:00", "naive": naive}, {"x": 1}],
+            "pair": ["2024-01-02T03:04:05+00:00"],
+        }
+        assert result["untouched"] is untouched
+        assert result["rows"][1] is payload["rows"][1]
+        assert payload["rows"][0]["at"] is utc
+        assert payload["pair"] == (utc,)
 
     def test_bad_session(self) -> None:
         asgi_app: fastapi.FastAPI = writer.serve.get_asgi_app(
