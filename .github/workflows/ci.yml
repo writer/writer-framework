@@ -22,6 +22,13 @@ jobs:
       - name: Install poetry
         run: pipx install poetry
 
+      # virtualenv 21.16+ cannot create Python 3.9 environments. Poetry uses it for the
+      # project .venv and for isolated builds of sdist-only dependencies, so keep Poetry's
+      # own environment on the newest 3.9-capable virtualenv release for this cell only.
+      - name: Keep Poetry able to create Python 3.9 environments
+        if: matrix.python-version == '3.9'
+        run: pipx runpip poetry install "virtualenv>=21.15.14,<21.16"
+
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
@@ -36,6 +43,9 @@ jobs:
 
       - name: install python3 environment
         run: poetry install --with build
+
+      - name: check the python3 environment uses Python ${{ matrix.python-version }}
+        run: poetry run python -c "import sys; v = '%d.%d' % sys.version_info[:2]; assert v == '${{ matrix.python-version }}', sys.version"
 
       - name: install ci dependencies and generate code
         run: poetry run alfred install.ci
